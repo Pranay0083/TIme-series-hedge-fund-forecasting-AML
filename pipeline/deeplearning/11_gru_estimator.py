@@ -334,6 +334,10 @@ class HorizonGRUEstimator:
         self.cols_crit: Optional[List[str]] = None
         self.model: Optional[nn.Module] = None
 
+        # Target normalization stats (fitted during training)
+        self._target_mean: float = 0.0
+        self._target_std: float = 1.0
+
         # Device selection: prefer CUDA, then MPS, then CPU
         if torch.cuda.is_available():
             self.device = torch.device("cuda")
@@ -437,6 +441,30 @@ class HorizonGRUEstimator:
                 df_val["weight"] = 1.0
         else:
             df_val = None
+
+        # --- Target standardization ------------------------------------------
+        # Financial returns are near-zero mean, so the randomly-initialized GRU
+        # (which also outputs near-zero) gets almost no gradient signal.
+        # Z-scoring targets forces the model to produce meaningful outputs.
+        raw_y = df_train["y_target"].values.astype(np.float64)
+        self._target_mean = float(np.mean(raw_y))
+        self._target_std = float(np.std(raw_y))
+        if self._target_std < 1e-12:
+            self._target_std = 1.0
+        print(
+            f"[{self.device}] Target normalization: "
+            f"mean={self._target_mean:.6f}, std={self._target_std:.6f}",
+            flush=True,
+        )
+
+        # Normalize targets in train and val
+        df_train["y_target"] = (
+            (df_train["y_target"] - self._target_mean) / self._target_std
+        ).astype(np.float32)
+        if df_val is not None:
+            df_val["y_target"] = (
+                (df_val["y_target"] - self._target_mean) / self._target_std
+            ).astype(np.float32)
 
         # --- Build sequence datasets -----------------------------------------
         train_ds = _SequenceDataset(
@@ -557,19 +585,23 @@ class HorizonGRUEstimator:
                 all_ys = np.concatenate(ys_list)
                 all_ws = np.concatenate(ws_list)
 
+                # Denormalize both predictions and targets for scoring
+                all_preds_denorm = all_preds * self._target_std + self._target_mean
+                all_ys_denorm = all_ys * self._target_std + self._target_mean
+
                 # Diagnostic: detect near-zero / constant / NaN predictions
-                pred_mean = np.mean(all_preds)
-                pred_std = np.std(all_preds)
-                pred_absmax = np.max(np.abs(all_preds))
-                n_nan = np.sum(np.isnan(all_preds))
-                y_std = np.std(all_ys)
+                pred_mean = np.mean(all_preds_denorm)
+                pred_std = np.std(all_preds_denorm)
+                pred_absmax = np.max(np.abs(all_preds_denorm))
+                n_nan = np.sum(np.isnan(all_preds_denorm))
+                y_std = np.std(all_ys_denorm)
                 print(
-                    f"[{self.device}]   Pred stats: mean={pred_mean:.6f}, std={pred_std:.6f}, "
+                    f"[{self.device}]   Pred stats (denorm): mean={pred_mean:.6f}, std={pred_std:.6f}, "
                     f"|max|={pred_absmax:.6f}, NaN={n_nan} | Target std={y_std:.6f}",
                     flush=True,
                 )
 
-                score = _skill_score(all_ys, all_preds, all_ws)
+                score = _skill_score(all_ys_denorm, all_preds_denorm, all_ws)
 
                 if score > best_val + 1e-6:
                     best_val = score
@@ -617,6 +649,8 @@ class HorizonGRUEstimator:
                 xb_seq = xb_seq.to(self.device, non_blocking=True)
                 xb_crit = xb_crit.to(self.device, non_blocking=True)
                 preds = self.model(xb_seq, xb_crit).cpu().numpy().reshape(-1)
+                # Denormalize predictions back to original target scale
+                preds = preds * self._target_std + self._target_mean
                 for i, oi in enumerate(orig_idx):
                     pred_map[int(oi)] = preds[i]
 
@@ -654,6 +688,8 @@ class HorizonGRUEstimator:
             "cols_seq": self.cols_seq,
             "cols_crit": self.cols_crit,
             "state_dict": self.model.state_dict(),
+            "_target_mean": self._target_mean,
+            "_target_std": self._target_std,
         }
         torch.save(payload, filepath)
 
@@ -668,5 +704,7 @@ class HorizonGRUEstimator:
         self.drop_rate = payload.get("drop_rate", 0.3)
         self.bidirectional = payload.get("bidirectional", False)
         self.seq_len = payload.get("seq_len", 10)
+        self._target_mean = payload.get("_target_mean", 0.0)
+        self._target_std = payload.get("_target_std", 1.0)
         self.model = self._build_model()
         self.model.load_state_dict(payload["state_dict"])
