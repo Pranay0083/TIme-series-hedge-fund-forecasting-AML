@@ -124,6 +124,13 @@ class _SequenceDataset(Dataset):
         targets = np.nan_to_num(targets, nan=0.0, posinf=0.0, neginf=0.0)
         weights = np.nan_to_num(weights, nan=0.0, posinf=0.0, neginf=0.0)
 
+        # Clip extreme values to prevent FP16 autocast overflow (FP16 max is ~65504)
+        # Feature engineering `epsilon=1e-8` creates 1e8 values that instantly become `inf` in FP16.
+        FP16_MAX = 60000.0
+        seq_vals = np.clip(seq_vals, -FP16_MAX, FP16_MAX)
+        crit_vals = np.clip(crit_vals, -FP16_MAX, FP16_MAX)
+        targets = np.clip(targets, -FP16_MAX, FP16_MAX)
+
         # Build windows per entity
         self.x_seq_windows: List[np.ndarray] = []
         self.x_crit: List[np.ndarray] = []
@@ -207,6 +214,11 @@ class _InferenceSequenceDataset(Dataset):
         crit_vals = np.nan_to_num(
             df[crit_cols].values.astype(np.float32), nan=0.0, posinf=0.0, neginf=0.0
         )
+        
+        # Clip extreme values for inference FP16 safety
+        FP16_MAX = 60000.0
+        seq_vals = np.clip(seq_vals, -FP16_MAX, FP16_MAX)
+        crit_vals = np.clip(crit_vals, -FP16_MAX, FP16_MAX)
         codes = df[code_col].values
         original_indices = df.index.values  # maps back to original order
 
