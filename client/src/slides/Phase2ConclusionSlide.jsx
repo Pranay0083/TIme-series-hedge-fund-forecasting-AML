@@ -37,7 +37,7 @@ export default function Phase2ConclusionSlide() {
 
           {/* Next steps */}
           <div className="space-y-4 fade-up opacity-0 stagger-3">
-            <h3 className="text-sm font-semibold text-text-primary uppercase tracking-wider flex items-center gap-2">
+            {/* <h3 className="text-sm font-semibold text-text-primary uppercase tracking-wider flex items-center gap-2">
               <div className="w-6 h-0.5 bg-accent" />
               Next Steps
             </h3>
@@ -73,12 +73,12 @@ export default function Phase2ConclusionSlide() {
                   </div>
                 </div>
               </div>
-            ))}
+            ))} */}
           </div>
         </div>
 
         {/* Updated tech stack */}
-        <div className="mt-6 glass-card p-5 fade-up opacity-0 stagger-4">
+        {/* <div className="mt-6 glass-card p-5 fade-up opacity-0 stagger-4">
           <h3 className="text-xs text-text-muted uppercase tracking-wider mb-3">Phase 2 Technology Stack</h3>
           <div className="flex flex-wrap gap-2">
             {['Python', 'PyTorch', 'LightGBM', 'Entity Embeddings', 'AdamW', 'Cosine Annealing', 'BatchNorm', 'Pandas', 'NumPy', 'Parquet'].map((tech) => (
@@ -87,7 +87,7 @@ export default function Phase2ConclusionSlide() {
               </span>
             ))}
           </div>
-        </div>
+        </div> */}
 
         {/* Sign off */}
         <div className="mt-4 text-center fade-up opacity-0 stagger-5">

@@ -24,6 +24,7 @@ mod_03 = import_local_module("03_feature_engineering")
 mod_05 = import_local_module("05_estimator_architectures")
 mod_07 = import_local_module("07_post_processing_ensembling")
 mod_08 = import_local_module("08_pipeline_infrastructure")
+mod_01_paths = import_local_module("01_paths")
 
 custom_weighted_rmse_score = mod_01.custom_weighted_rmse_score
 create_spread_ratios = mod_03.create_spread_ratios
@@ -204,8 +205,9 @@ def run_submission_mode(train_df, test_df=None):
             'id': test_df['id'] if 'id' in test_df.columns else range(len(test_df)),
             'prediction': submission_preds
         })
-        submission.to_csv('submission.csv', index=False)
-        print("\nSuccessfully generated submission.csv")
+        submission_path = mod_01_paths.OUTPUTS_DIR / "dl_main_submission.csv"
+        submission.to_csv(submission_path, index=False)
+        print(f"\nSuccessfully generated {submission_path.name} at {submission_path.parent}")
     else:
         print("\nNo explicit test data given. Models trained and saved exclusively.")
 
@@ -256,8 +258,9 @@ def run_inference_mode(train_df, test_df):
         'prediction': submission_preds
     })
     
-    submission.to_csv('submission.csv', index=False)
-    print("\nSuccessfully generated submission.csv via fast inference.")
+    submission_path = mod_01_paths.OUTPUTS_DIR / "dl_main_submission.csv"
+    submission.to_csv(submission_path, index=False)
+    print(f"\nSuccessfully generated {submission_path.name} via fast inference at {submission_path.parent}")
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Advanced Forecasting Gemini Pipeline")
