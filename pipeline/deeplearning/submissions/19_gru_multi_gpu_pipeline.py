@@ -69,7 +69,7 @@ mod_obj = _import("../01_optimization_objective")
 mod_fe = _import("../03_feature_engineering")
 mod_post = _import("../07_post_processing_ensembling")
 mod_infra = _import("../08_pipeline_infrastructure")
-mod_gru = _import("11_gru_estimator")
+mod_gru = _import("../11_gru_estimator")
 
 TRAIN_PATH = mod_paths.TRAIN_PATH
 TEST_PATH = mod_paths.TEST_PATH
@@ -365,24 +365,27 @@ def main():
 
     t_train_start = time.time()
 
-    # Launch parallel workers — assign horizons round-robin to GPUs
-    processes = []
-    for i, hz in enumerate(horizons):
-        gpu_id = i % n_gpus
-        p = mp.Process(
-            target=_train_single_horizon,
-            args=(gpu_id, hz, _tmp_train, _tmp_test, args.seeds, gru_config, result_queue),
-        )
-        p.start()
-        processes.append(p)
-
-    # Collect results
+    # Process horizons in batches based on available GPUs to prevent OOM
     results = []
-    for _ in range(len(horizons)):
-        results.append(result_queue.get())
-
-    for p in processes:
-        p.join()
+    for batch_start in range(0, len(horizons), n_gpus):
+        batch_horizons = horizons[batch_start:batch_start + n_gpus]
+        processes = []
+        
+        for i, hz in enumerate(batch_horizons):
+            gpu_id = i % n_gpus
+            p = mp.Process(
+                target=_train_single_horizon,
+                args=(gpu_id, hz, _tmp_train, _tmp_test, args.seeds, gru_config, result_queue),
+            )
+            p.start()
+            processes.append(p)
+            
+        # Wait for this batch to finish before launching the next batch
+        for _ in range(len(batch_horizons)):
+            results.append(result_queue.get())
+            
+        for p in processes:
+            p.join()
 
     t_train_elapsed = time.time() - t_train_start
 
