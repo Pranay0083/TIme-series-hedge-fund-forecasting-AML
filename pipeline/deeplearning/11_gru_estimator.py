@@ -129,7 +129,12 @@ class _SequenceDataset(Dataset):
         self.w: List[float] = []
 
         unique_codes = np.unique(codes)
-        for code in unique_codes:
+        import time
+        start_t = time.time()
+        print(f"[Dataset] Grouping {len(unique_codes)} unique entities into sliding windows of length {seq_len}...", flush=True)
+        for i, code in enumerate(unique_codes):
+            if (i + 1) % 500 == 0:
+                print(f"[Dataset] Processed {i + 1}/{len(unique_codes)} entities... ({time.time() - start_t:.1f}s elapsed)", flush=True)
             mask = codes == code
             ent_seq = seq_vals[mask]       # [T, n_seq_features]
             ent_crit = crit_vals[mask]
@@ -483,7 +488,12 @@ class HorizonGRUEstimator:
 
         for epoch in range(self.max_epochs):
             self.model.train()
-            for xb_seq, xb_crit, yb, wb in train_dl:
+            import time
+            ep_start = time.time()
+            print(f"[{self.device}] Epoch {epoch+1}/{self.max_epochs} - Starting training over {len(train_dl)} batches...", flush=True)
+            for b_idx, (xb_seq, xb_crit, yb, wb) in enumerate(train_dl):
+                if (b_idx + 1) % 200 == 0:
+                    print(f"[{self.device}]   ... Batch {b_idx + 1}/{len(train_dl)} ({time.time() - ep_start:.1f}s elapsed)", flush=True)
                 xb_seq = xb_seq.to(self.device, non_blocking=True)
                 xb_crit = xb_crit.to(self.device, non_blocking=True)
                 yb = yb.to(self.device, non_blocking=True).unsqueeze(1)
@@ -509,6 +519,9 @@ class HorizonGRUEstimator:
             if scheduler is not None:
                 scheduler.step()
 
+            ep_time = time.time() - ep_start
+            print(f"[{self.device}] Epoch {epoch+1}/{self.max_epochs} - Training finished in {ep_time:.1f}s. Running validation...", flush=True)
+
             # --- Validation evaluation ----------------------------------------
             if use_val:
                 self.model.eval()
@@ -528,6 +541,8 @@ class HorizonGRUEstimator:
                 all_ys = np.concatenate(ys_list)
                 all_ws = np.concatenate(ws_list)
                 score = _skill_score(all_ys, all_preds, all_ws)
+
+                print(f"[{self.device}] Epoch {epoch+1}/{self.max_epochs} - Val Skill: {score:.6f} (Best: {best_val:.6f}, Patience: {bad_epochs}/{self.patience})", flush=True)
 
                 if score > best_val + 1e-6:
                     best_val = score

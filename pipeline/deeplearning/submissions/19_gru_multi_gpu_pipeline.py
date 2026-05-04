@@ -63,12 +63,12 @@ def _import(name: str):
     return mod
 
 
-mod_paths = _import("01_paths")
-mod_log = _import("02_logging")
-mod_obj = _import("01_optimization_objective")
-mod_fe = _import("03_feature_engineering")
-mod_post = _import("07_post_processing_ensembling")
-mod_infra = _import("08_pipeline_infrastructure")
+mod_paths = _import("../01_paths")
+mod_log = _import("../02_logging")
+mod_obj = _import("../01_optimization_objective")
+mod_fe = _import("../03_feature_engineering")
+mod_post = _import("../07_post_processing_ensembling")
+mod_infra = _import("../08_pipeline_infrastructure")
 mod_gru = _import("11_gru_estimator")
 
 TRAIN_PATH = mod_paths.TRAIN_PATH
@@ -140,6 +140,7 @@ def _train_single_horizon(
         t0 = time.time()
 
         # Load only this horizon's data (memory efficient)
+        print(f"[GPU {gpu_id}] H{hz}: Loading training parquet {train_fe_path}...", flush=True)
         train_full = pd.read_parquet(train_fe_path)
         tr_hz = train_full[train_full["horizon"] == hz].copy()
         del train_full
@@ -147,6 +148,7 @@ def _train_single_horizon(
 
         te_hz = None
         if test_fe_path and os.path.exists(test_fe_path):
+            print(f"[GPU {gpu_id}] H{hz}: Loading test parquet {test_fe_path}...", flush=True)
             test_full = pd.read_parquet(test_fe_path)
             te_hz = test_full[test_full["horizon"] == hz].copy()
             del test_full
@@ -160,7 +162,7 @@ def _train_single_horizon(
 
         print(
             f"[GPU {gpu_id}] H{hz}: fit={len(tr_fit):,} | val={len(tr_val):,} | "
-            f"test={len(te_hz) if te_hz is not None else 0:,}"
+            f"test={len(te_hz) if te_hz is not None else 0:,}", flush=True
         )
 
         y_hold = tr_val["y_target"].values
@@ -171,7 +173,7 @@ def _train_single_horizon(
             tst_pred = np.zeros(len(te_hz))
 
         for seed in seeds:
-            print(f"[GPU {gpu_id}] H{hz}: training seed {seed}...")
+            print(f"[GPU {gpu_id}] H{hz}: training seed {seed}...", flush=True)
             est = HorizonGRUEstimator(
                 horizon=hz,
                 random_seed=seed,
@@ -202,14 +204,14 @@ def _train_single_horizon(
             os.makedirs(ckpt_dir, exist_ok=True)
             ckpt = os.path.join(ckpt_dir, f"19_gru_horizon_{hz}_seed_{seed}.pt")
             est.save(ckpt)
-            print(f"[GPU {gpu_id}] H{hz}: saved {ckpt}")
+            print(f"[GPU {gpu_id}] H{hz}: saved {ckpt}", flush=True)
 
         # Compute horizon-level score
         hz_score = weighted_rmse_score(y_hold, val_pred, sample_weight=w_hold)
         elapsed = time.time() - t0
         print(
             f"[GPU {gpu_id}] H{hz}: CV skill = {hz_score:.6f} | "
-            f"Time = {elapsed:.1f}s ({elapsed / 60:.1f} min)"
+            f"Time = {elapsed:.1f}s ({elapsed / 60:.1f} min)", flush=True
         )
 
         # Build test output DataFrame
