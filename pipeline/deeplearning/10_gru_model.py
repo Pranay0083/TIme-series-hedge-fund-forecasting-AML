@@ -3,9 +3,8 @@ GRU model architecture for time-series hedge fund forecasting.
 
 Design rationale:
     Financial entities (identified by 'code') are observed across multiple timesteps.
-    A GRU captures temporal dependencies within each entity's feature trajectory,
-    something the existing BottleneckAutoencoderMLP (which treats rows independently)
-    cannot do.
+    A GRU captures temporal dependencies within each entity's feature trajectory
+    by processing per-entity time-ordered feature sequences.
 
     The architecture uses:
     1. A GRU encoder that processes per-entity time-ordered feature sequences.

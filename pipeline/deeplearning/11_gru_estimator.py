@@ -1,5 +1,5 @@
 """
-GRU Estimator — drop-in replacement for HorizonTorchEstimator with sequence awareness.
+GRU Estimator — sequence-aware deep learning estimator for time-series forecasting.
 
 Key design decisions:
     1.  **Sequence construction**: Groups rows by entity ('code') and orders by
@@ -51,7 +51,7 @@ SequenceGRU = _mod_gru.SequenceGRU
 
 
 # ---------------------------------------------------------------------------
-# Critical-feature identification (reused from 09_torch_estimator)
+# Critical-feature identification
 # ---------------------------------------------------------------------------
 def critical_feature_names(feature_cols: Sequence[str]) -> List[str]:
     """Columns passed as x_critical: engineered spreads, z-scores, target encoding."""
@@ -280,8 +280,7 @@ def _skill_score(y_true: np.ndarray, y_pred: np.ndarray, w: np.ndarray) -> float
 # ---------------------------------------------------------------------------
 class HorizonGRUEstimator:
     """
-    GRU-based estimator that mirrors the HorizonTorchEstimator API
-    so it is a drop-in replacement in the submission pipelines.
+    GRU-based estimator for sequence-aware time-series forecasting.
     """
 
     def __init__(
