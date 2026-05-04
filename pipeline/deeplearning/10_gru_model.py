@@ -76,11 +76,11 @@ class SequenceGRU(nn.Module):
 
         self.mlp_head = nn.Sequential(
             nn.Linear(combined_dim, 128),
-            nn.BatchNorm1d(128),
+            nn.LayerNorm(128),
             nn.SiLU(),
             nn.Dropout(drop_rate),
             nn.Linear(128, 64),
-            nn.BatchNorm1d(64),
+            nn.LayerNorm(64),
             nn.SiLU(),
             nn.Dropout(drop_rate * 0.5),
             nn.Linear(64, 1),

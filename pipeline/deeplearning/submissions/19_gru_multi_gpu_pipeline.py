@@ -353,11 +353,11 @@ def main():
         max_epochs=args.max_epochs,
         patience=args.patience,
         val_frac_timesteps=0.12,
-        loss="mse",
+        loss="huber",
         lr_scheduler="cosine",
         cosine_min_lr=1e-6,
         use_amp=True,
-        num_workers=4,
+        num_workers=0,
     )
 
     mp.set_start_method("spawn", force=True)

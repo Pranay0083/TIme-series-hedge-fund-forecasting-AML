@@ -121,6 +121,8 @@ class _SequenceDataset(Dataset):
         # NaN / inf cleanup
         seq_vals = np.nan_to_num(seq_vals, nan=0.0, posinf=0.0, neginf=0.0)
         crit_vals = np.nan_to_num(crit_vals, nan=0.0, posinf=0.0, neginf=0.0)
+        targets = np.nan_to_num(targets, nan=0.0, posinf=0.0, neginf=0.0)
+        weights = np.nan_to_num(weights, nan=0.0, posinf=0.0, neginf=0.0)
 
         # Build windows per entity
         self.x_seq_windows: List[np.ndarray] = []
@@ -164,16 +166,19 @@ class _SequenceDataset(Dataset):
         self.y = np.array(self.y, dtype=np.float32)
         self.w = np.array(self.w, dtype=np.float32)
 
-    def __len__(self):
-        return len(self.y)
-
-    def __getitem__(self, idx):
-        return (
-            torch.from_numpy(self.x_seq_windows[idx]),
-            torch.from_numpy(self.x_crit[idx]),
-            torch.tensor(self.y[idx]),
-            torch.tensor(self.w[idx]),
-        )
+    def get_fast_batches(self, batch_size: int, shuffle: bool = True):
+        N = len(self.y)
+        indices = np.arange(N)
+        if shuffle:
+            np.random.shuffle(indices)
+        for i in range(0, N, batch_size):
+            idx = indices[i:i + batch_size]
+            yield (
+                torch.from_numpy(self.x_seq_windows[idx]),
+                torch.from_numpy(self.x_crit[idx]),
+                torch.from_numpy(self.y[idx]),
+                torch.from_numpy(self.w[idx]),
+            )
 
 
 class _InferenceSequenceDataset(Dataset):
@@ -235,15 +240,14 @@ class _InferenceSequenceDataset(Dataset):
         self.x_crit = np.stack(self.x_crit)
         self.original_idx = np.array(self.original_idx)
 
-    def __len__(self):
-        return len(self.original_idx)
-
-    def __getitem__(self, idx):
-        return (
-            torch.from_numpy(self.x_seq_windows[idx]),
-            torch.from_numpy(self.x_crit[idx]),
-            self.original_idx[idx],
-        )
+    def get_fast_batches(self, batch_size: int):
+        N = len(self.original_idx)
+        for i in range(0, N, batch_size):
+            yield (
+                torch.from_numpy(self.x_seq_windows[i:i + batch_size]),
+                torch.from_numpy(self.x_crit[i:i + batch_size]),
+                self.original_idx[i:i + batch_size],
+            )
 
 
 # ---------------------------------------------------------------------------
@@ -447,25 +451,7 @@ class HorizonGRUEstimator:
                 seq_len=self.seq_len,
             )
 
-        pin = self.device.type == "cuda"
-        train_dl = DataLoader(
-            train_ds,
-            batch_size=self.batch_size,
-            shuffle=True,
-            drop_last=False,
-            num_workers=self.num_workers,
-            pin_memory=pin,
-            persistent_workers=self.num_workers > 0,
-        )
-        if use_val:
-            val_dl = DataLoader(
-                val_ds,
-                batch_size=self.batch_size * 2,
-                shuffle=False,
-                num_workers=self.num_workers,
-                pin_memory=pin,
-                persistent_workers=self.num_workers > 0,
-            )
+        num_train_batches = int(np.ceil(len(train_ds.y) / self.batch_size))
 
         # --- Model, optimiser, scheduler, scaler -----------------------------
         self.model = self._build_model()
@@ -490,10 +476,10 @@ class HorizonGRUEstimator:
             self.model.train()
             import time
             ep_start = time.time()
-            print(f"[{self.device}] Epoch {epoch+1}/{self.max_epochs} - Starting training over {len(train_dl)} batches...", flush=True)
-            for b_idx, (xb_seq, xb_crit, yb, wb) in enumerate(train_dl):
+            print(f"[{self.device}] Epoch {epoch+1}/{self.max_epochs} - Starting training over {num_train_batches} batches...", flush=True)
+            for b_idx, (xb_seq, xb_crit, yb, wb) in enumerate(train_ds.get_fast_batches(self.batch_size, shuffle=True)):
                 if (b_idx + 1) % 200 == 0:
-                    print(f"[{self.device}]   ... Batch {b_idx + 1}/{len(train_dl)} ({time.time() - ep_start:.1f}s elapsed)", flush=True)
+                    print(f"[{self.device}]   ... Batch {b_idx + 1}/{num_train_batches} ({time.time() - ep_start:.1f}s elapsed)", flush=True)
                 xb_seq = xb_seq.to(self.device, non_blocking=True)
                 xb_crit = xb_crit.to(self.device, non_blocking=True)
                 yb = yb.to(self.device, non_blocking=True).unsqueeze(1)
@@ -502,13 +488,19 @@ class HorizonGRUEstimator:
                 opt.zero_grad(set_to_none=True)
                 with torch.amp.autocast("cuda", enabled=self.use_amp):
                     pred = self.model(xb_seq, xb_crit)
-                    if str(self.loss).lower() == "huber":
-                        per_ex = F.smooth_l1_loss(
-                            pred, yb, beta=self.huber_delta, reduction="none"
-                        )
-                    else:
-                        per_ex = (pred - yb) ** 2
-                    loss = (wb.unsqueeze(1) * per_ex).sum() / (wb.sum() + 1e-8)
+                
+                # Compute loss in FP32 to prevent NaNs and FP16 underflow/overflow
+                pred_f32 = pred.float()
+                yb_f32 = yb.float()
+                wb_f32 = wb.float()
+                
+                if str(self.loss).lower() == "huber":
+                    per_ex = F.smooth_l1_loss(
+                        pred_f32, yb_f32, beta=self.huber_delta, reduction="none"
+                    )
+                else:
+                    per_ex = (pred_f32 - yb_f32) ** 2
+                loss = (wb_f32.unsqueeze(1) * per_ex).sum() / (wb_f32.sum() + 1e-5)
 
                 scaler.scale(loss).backward()
                 scaler.unscale_(opt)
@@ -529,7 +521,7 @@ class HorizonGRUEstimator:
                 ys_list = []
                 ws_list = []
                 with torch.no_grad(), torch.amp.autocast("cuda", enabled=self.use_amp):
-                    for xb_seq, xb_crit, yb, wb in val_dl:
+                    for xb_seq, xb_crit, yb, wb in val_ds.get_fast_batches(self.batch_size * 2, shuffle=False):
                         xb_seq = xb_seq.to(self.device, non_blocking=True)
                         xb_crit = xb_crit.to(self.device, non_blocking=True)
                         p = self.model(xb_seq, xb_crit).cpu().numpy()
@@ -577,23 +569,16 @@ class HorizonGRUEstimator:
             seq_len=self.seq_len,
         )
 
-        pin = self.device.type == "cuda"
-        inf_dl = DataLoader(
-            inf_ds,
-            batch_size=self.batch_size * 2,
-            shuffle=False,
-            num_workers=self.num_workers,
-            pin_memory=pin,
-        )
+        # Custom generator is used, removing dataloader.
 
         # Collect predictions keyed by original index
         pred_map: Dict[int, float] = {}
         with torch.no_grad(), torch.amp.autocast("cuda", enabled=self.use_amp):
-            for xb_seq, xb_crit, orig_idx in inf_dl:
+            for xb_seq, xb_crit, orig_idx in inf_ds.get_fast_batches(self.batch_size * 2):
                 xb_seq = xb_seq.to(self.device, non_blocking=True)
                 xb_crit = xb_crit.to(self.device, non_blocking=True)
                 preds = self.model(xb_seq, xb_crit).cpu().numpy().reshape(-1)
-                for i, oi in enumerate(orig_idx.numpy()):
+                for i, oi in enumerate(orig_idx):
                     pred_map[int(oi)] = preds[i]
 
         # Build output aligned with the original DataFrame index
