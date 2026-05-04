@@ -1,32 +1,33 @@
 #!/usr/bin/env python3
 """
-Experiment 19 — Multi-GPU GRU Pipeline (4× T4 optimised)
+Experiment 19 — Multi-GPU GRU Pipeline (per horizon × sub_category)
 
 Strategy
-    Trains 4 independent GRU models (one per horizon) on 4 separate GPUs
-    simultaneously using torch.multiprocessing.  Each process owns one GPU
-    and one horizon, eliminating cross-GPU communication overhead entirely.
+    Trains one independent GRU model per (horizon, sub_category) pair.
+    Tasks are distributed across available GPUs using a task queue,
+    with each GPU worker pulling the next available (hz, subcat) task
+    when it finishes the current one.
 
-    This is NOT DataParallel or DistributedDataParallel — those add overhead
-    for a model this small.  Instead, this is embarrassingly-parallel
-    per-horizon training, which is optimal when #horizons == #GPUs.
+    This granular partitioning gives each model a more homogeneous data
+    distribution to learn from, improving signal extraction on the
+    low-SNR financial data.
 
-Performance optimisations for T4
-    • FP16 autocast + GradScaler (65 TFLOPS vs 8.1 TFLOPS FP32)
+Performance notes
+    • FP32 training (FP16 disabled — GRU hidden states lose precision)
     • batch_size=4096 (fills T4 memory efficiently)
-    • pin_memory + num_workers=4 (overlapped CPU→GPU transfers)
     • Cosine LR schedule for faster convergence
     • Gradient clipping (max_norm=1.0) for GRU stability
 
 Outputs (repo root)
     outputs/gru_multi_gpu_results.txt
     outputs/gru_multi_gpu_submission.csv  (when test data exists)
-    pipeline/deeplearning/models/19_gru_horizon_{h}_seed_{s}.pt
+    pipeline/deeplearning/models/19_gru_h{h}_sc{subcat}_seed{s}.pt
 
 Usage
-    python 19_gru_multi_gpu_pipeline.py                    # all 4 horizons
-    python 19_gru_multi_gpu_pipeline.py --horizons 1 3     # only H1 & H3
-    python 19_gru_multi_gpu_pipeline.py --gpus 2           # use only 2 GPUs
+    python 19_gru_multi_gpu_pipeline.py                        # all tasks
+    python 19_gru_multi_gpu_pipeline.py --horizons 1 3         # only H1 & H3
+    python 19_gru_multi_gpu_pipeline.py --gpus 2               # use only 2 GPUs
+    python 19_gru_multi_gpu_pipeline.py --subcategories A B    # only specific subcats
 """
 import argparse
 import gc
@@ -115,12 +116,19 @@ def build_advanced_features(df, target_encoder=None, is_train=True):
     return df, target_encoder
 
 
+def _safe_subcat_str(subcat) -> str:
+    """Convert sub_category value to a filesystem-safe string."""
+    s = str(subcat).replace("/", "_").replace("\\", "_").replace(" ", "_")
+    return s
+
+
 # ---------------------------------------------------------------------------
-# Per-horizon worker (runs on a single GPU)
+# Per-(horizon, sub_category) worker (runs on a single GPU)
 # ---------------------------------------------------------------------------
-def _train_single_horizon(
+def _train_single_task(
     gpu_id: int,
     hz: int,
+    subcat: str,
     train_fe_path: str,
     test_fe_path: Optional[str],
     seeds: List[int],
@@ -128,52 +136,88 @@ def _train_single_horizon(
     result_queue: mp.Queue,
 ):
     """
-    Runs in a child process.  Loads only the data slice for this horizon
-    to minimise memory, trains the GRU on the assigned GPU, and puts
-    results into the shared queue.
+    Runs in a child process.  Loads the data slice for this (horizon, sub_category)
+    pair, trains the GRU on the assigned GPU, and puts results into the shared queue.
     """
+    task_id = f"H{hz}_SC{subcat}"
     try:
         torch.cuda.set_device(gpu_id)
         device_name = torch.cuda.get_device_name(gpu_id)
-        print(f"[GPU {gpu_id}] Horizon {hz} — starting on {device_name}")
+        print(f"[GPU {gpu_id}] {task_id} — starting on {device_name}")
 
         t0 = time.time()
 
-        # Load only this horizon's data (memory efficient)
-        print(f"[GPU {gpu_id}] H{hz}: Loading training parquet {train_fe_path}...", flush=True)
+        # Load and filter to this (horizon, sub_category) pair
+        print(f"[GPU {gpu_id}] {task_id}: Loading training parquet...", flush=True)
         train_full = pd.read_parquet(train_fe_path)
-        tr_hz = train_full[train_full["horizon"] == hz].copy()
+        tr_slice = train_full[
+            (train_full["horizon"] == hz) & (train_full["sub_category"] == subcat)
+        ].copy()
         del train_full
         gc.collect()
 
-        te_hz = None
+        if len(tr_slice) == 0:
+            print(f"[GPU {gpu_id}] {task_id}: No training data — skipping.", flush=True)
+            result_queue.put({
+                "horizon": hz, "sub_category": subcat, "gpu_id": gpu_id,
+                "score": 0.0, "elapsed": 0.0,
+                "y_hold": np.array([]), "val_pred": np.array([]),
+                "w_hold": np.array([]), "test_df": None, "skipped": True,
+            })
+            return
+
+        te_slice = None
         if test_fe_path and os.path.exists(test_fe_path):
-            print(f"[GPU {gpu_id}] H{hz}: Loading test parquet {test_fe_path}...", flush=True)
+            print(f"[GPU {gpu_id}] {task_id}: Loading test parquet...", flush=True)
             test_full = pd.read_parquet(test_fe_path)
-            te_hz = test_full[test_full["horizon"] == hz].copy()
+            te_slice = test_full[
+                (test_full["horizon"] == hz) & (test_full["sub_category"] == subcat)
+            ].copy()
             del test_full
             gc.collect()
+            if len(te_slice) == 0:
+                te_slice = None
 
         # Train/val split by ts_index threshold
-        fit_mask = tr_hz.ts_index <= VAL_THRESHOLD
-        val_mask = tr_hz.ts_index > VAL_THRESHOLD
-        tr_fit = tr_hz.loc[fit_mask]
-        tr_val = tr_hz.loc[val_mask]
+        fit_mask = tr_slice.ts_index <= VAL_THRESHOLD
+        val_mask = tr_slice.ts_index > VAL_THRESHOLD
+        tr_fit = tr_slice.loc[fit_mask]
+        tr_val = tr_slice.loc[val_mask]
 
         print(
-            f"[GPU {gpu_id}] H{hz}: fit={len(tr_fit):,} | val={len(tr_val):,} | "
-            f"test={len(te_hz) if te_hz is not None else 0:,}", flush=True
+            f"[GPU {gpu_id}] {task_id}: fit={len(tr_fit):,} | val={len(tr_val):,} | "
+            f"test={len(te_slice) if te_slice is not None else 0:,}",
+            flush=True,
         )
+
+        # Skip if fit or val set is too small for meaningful training
+        if len(tr_fit) < 50 or len(tr_val) < 10:
+            print(
+                f"[GPU {gpu_id}] {task_id}: Too few samples "
+                f"(fit={len(tr_fit)}, val={len(tr_val)}) — skipping.",
+                flush=True,
+            )
+            result_queue.put({
+                "horizon": hz, "sub_category": subcat, "gpu_id": gpu_id,
+                "score": 0.0, "elapsed": 0.0,
+                "y_hold": tr_val["y_target"].values if len(tr_val) > 0 else np.array([]),
+                "val_pred": np.zeros(len(tr_val)),
+                "w_hold": tr_val["weight"].values if len(tr_val) > 0 else np.array([]),
+                "test_df": None, "skipped": True,
+            })
+            return
 
         y_hold = tr_val["y_target"].values
         w_hold = tr_val["weight"].values
         val_pred = np.zeros(len(tr_val))
         tst_pred = None
-        if te_hz is not None and len(te_hz):
-            tst_pred = np.zeros(len(te_hz))
+        if te_slice is not None and len(te_slice):
+            tst_pred = np.zeros(len(te_slice))
+
+        subcat_safe = _safe_subcat_str(subcat)
 
         for seed in seeds:
-            print(f"[GPU {gpu_id}] H{hz}: training seed {seed}...", flush=True)
+            print(f"[GPU {gpu_id}] {task_id}: training seed {seed}...", flush=True)
             est = HorizonGRUEstimator(
                 horizon=hz,
                 random_seed=seed,
@@ -195,34 +239,38 @@ def _train_single_horizon(
             val_pred += p_val / len(seeds)
 
             if tst_pred is not None:
-                raw = est.predict(te_hz)
+                raw = est.predict(te_slice)
                 clipped = apply_target_clipping(raw, tr_fit["y_target"].values)
                 tst_pred += clipped / len(seeds)
 
             # Save checkpoint
             ckpt_dir = os.path.join(_DL_ROOT, "models")
             os.makedirs(ckpt_dir, exist_ok=True)
-            ckpt = os.path.join(ckpt_dir, f"19_gru_horizon_{hz}_seed_{seed}.pt")
+            ckpt = os.path.join(
+                ckpt_dir, f"19_gru_h{hz}_sc{subcat_safe}_seed{seed}.pt"
+            )
             est.save(ckpt)
-            print(f"[GPU {gpu_id}] H{hz}: saved {ckpt}", flush=True)
+            print(f"[GPU {gpu_id}] {task_id}: saved {ckpt}", flush=True)
 
-        # Compute horizon-level score
-        hz_score = weighted_rmse_score(y_hold, val_pred, sample_weight=w_hold)
+        # Compute task-level score
+        task_score = weighted_rmse_score(y_hold, val_pred, sample_weight=w_hold)
         elapsed = time.time() - t0
         print(
-            f"[GPU {gpu_id}] H{hz}: CV skill = {hz_score:.6f} | "
-            f"Time = {elapsed:.1f}s ({elapsed / 60:.1f} min)", flush=True
+            f"[GPU {gpu_id}] {task_id}: CV skill = {task_score:.6f} | "
+            f"Time = {elapsed:.1f}s ({elapsed / 60:.1f} min)",
+            flush=True,
         )
 
         # Build test output DataFrame
         test_df = None
         if tst_pred is not None:
-            test_df = pd.DataFrame({"id": te_hz["id"].values, "prediction": tst_pred})
+            test_df = pd.DataFrame({"id": te_slice["id"].values, "prediction": tst_pred})
 
         result_queue.put({
             "horizon": hz,
+            "sub_category": subcat,
             "gpu_id": gpu_id,
-            "score": hz_score,
+            "score": task_score,
             "elapsed": elapsed,
             "y_hold": y_hold,
             "val_pred": val_pred,
@@ -234,6 +282,7 @@ def _train_single_horizon(
         import traceback
         result_queue.put({
             "horizon": hz,
+            "sub_category": subcat,
             "gpu_id": gpu_id,
             "error": str(exc),
             "traceback": traceback.format_exc(),
@@ -244,10 +293,16 @@ def _train_single_horizon(
 # Main orchestrator
 # ---------------------------------------------------------------------------
 def main():
-    parser = argparse.ArgumentParser(description="Multi-GPU GRU Pipeline")
+    parser = argparse.ArgumentParser(
+        description="Multi-GPU GRU Pipeline (per horizon × sub_category)"
+    )
     parser.add_argument(
         "--horizons", nargs="+", type=int, default=None,
         help="Horizons to train (default: all [1,3,10,25])"
+    )
+    parser.add_argument(
+        "--subcategories", nargs="+", type=str, default=None,
+        help="Sub-categories to train (default: all found in data)"
     )
     parser.add_argument(
         "--gpus", type=int, default=None,
@@ -283,10 +338,10 @@ def main():
 
     horizons = args.horizons if args.horizons else HORIZONS
     n_gpus_available = torch.cuda.device_count()
-    n_gpus = min(args.gpus or n_gpus_available, n_gpus_available, len(horizons))
+    n_gpus = min(args.gpus or n_gpus_available, n_gpus_available) if n_gpus_available > 0 else 1
 
     logger.info("=" * 70)
-    logger.info("EXPERIMENT 19: MULTI-GPU GRU PIPELINE")
+    logger.info("EXPERIMENT 19: MULTI-GPU GRU PIPELINE (per horizon × sub_category)")
     logger.info("=" * 70)
     logger.info(f"Start:        {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
     logger.info(f"GPUs:         {n_gpus} / {n_gpus_available} available")
@@ -314,6 +369,27 @@ def main():
     del train_raw
     gc.collect()
 
+    # Discover all (horizon, sub_category) pairs from training data
+    unique_subcats = sorted(train_fe["sub_category"].unique().tolist(), key=str)
+    if args.subcategories:
+        unique_subcats = [sc for sc in unique_subcats if sc in args.subcategories]
+
+    # Build task list: all (horizon, sub_category) pairs
+    tasks = []
+    for hz in horizons:
+        hz_data = train_fe[train_fe["horizon"] == hz]
+        hz_subcats = sorted(hz_data["sub_category"].unique().tolist(), key=str)
+        if args.subcategories:
+            hz_subcats = [sc for sc in hz_subcats if sc in args.subcategories]
+        for sc in hz_subcats:
+            tasks.append((hz, sc))
+
+    logger.info(f"Sub-categories: {unique_subcats}")
+    logger.info(f"Total tasks:    {len(tasks)} (horizon × sub_category pairs)")
+    for hz in horizons:
+        hz_tasks = [t for t in tasks if t[0] == hz]
+        logger.info(f"  Horizon {hz}: {len(hz_tasks)} sub_categories")
+
     # Save engineered data to temp parquet for child processes
     _tmp_train = os.path.join(_DL_ROOT, "_tmp_train_fe.parquet")
     train_fe.to_parquet(_tmp_train, index=False)
@@ -339,7 +415,7 @@ def main():
     # ------------------------------------------------------------------
     # Phase 2: Parallel GRU training (multi-GPU)
     # ------------------------------------------------------------------
-    logger.info(f"\n--- Phase 2: Parallel Training on {n_gpus} GPUs ---")
+    logger.info(f"\n--- Phase 2: Parallel Training on {n_gpus} GPUs ({len(tasks)} tasks) ---")
 
     gru_config = dict(
         hidden_dim=args.hidden_dim,
@@ -356,7 +432,7 @@ def main():
         loss="huber",
         lr_scheduler="cosine",
         cosine_min_lr=1e-6,
-        use_amp=True,
+        use_amp=False,  # FP16 disabled for GRU stability
         num_workers=0,
     )
 
@@ -365,27 +441,31 @@ def main():
 
     t_train_start = time.time()
 
-    # Process horizons in batches based on available GPUs to prevent OOM
+    # Process tasks in batches of n_gpus
     results = []
-    for batch_start in range(0, len(horizons), n_gpus):
-        batch_horizons = horizons[batch_start:batch_start + n_gpus]
+    for batch_start in range(0, len(tasks), n_gpus):
+        batch_tasks = tasks[batch_start : batch_start + n_gpus]
         processes = []
-        
-        for i, hz in enumerate(batch_horizons):
+
+        for i, (hz, sc) in enumerate(batch_tasks):
             gpu_id = i % n_gpus
             p = mp.Process(
-                target=_train_single_horizon,
-                args=(gpu_id, hz, _tmp_train, _tmp_test, args.seeds, gru_config, result_queue),
+                target=_train_single_task,
+                args=(gpu_id, hz, sc, _tmp_train, _tmp_test, args.seeds,
+                      gru_config, result_queue),
             )
             p.start()
             processes.append(p)
-            
-        # Wait for this batch to finish before launching the next batch
-        for _ in range(len(batch_horizons)):
+
+        # Collect results for this batch
+        for _ in range(len(batch_tasks)):
             results.append(result_queue.get())
-            
+
         for p in processes:
             p.join()
+
+        completed = len(results)
+        logger.info(f"  Batch complete: {completed}/{len(tasks)} tasks done")
 
     t_train_elapsed = time.time() - t_train_start
 
@@ -398,32 +478,70 @@ def main():
     for r in results:
         if "error" in r:
             logger.error(
-                f"[GPU {r['gpu_id']}] Horizon {r['horizon']} FAILED:\n"
+                f"[GPU {r['gpu_id']}] H{r['horizon']}_SC{r['sub_category']} FAILED:\n"
                 f"{r['traceback']}"
             )
-            continue
 
-    # Sort results by horizon
-    ok_results = [r for r in results if "error" not in r]
-    ok_results.sort(key=lambda r: r["horizon"])
+    # Separate successful and skipped results
+    ok_results = [r for r in results if "error" not in r and not r.get("skipped")]
+    skipped_results = [r for r in results if r.get("skipped")]
+    failed_results = [r for r in results if "error" in r]
 
-    # Aggregate CV scores
+    logger.info(f"  Successful: {len(ok_results)} | Skipped: {len(skipped_results)} | Failed: {len(failed_results)}")
+
+    # Sort by (horizon, sub_category)
+    ok_results.sort(key=lambda r: (r["horizon"], str(r["sub_category"])))
+
+    # Aggregate CV scores — per horizon and per (horizon, sub_category)
     all_y, all_pred, all_w = [], [], []
-    horizon_scores = {}
+    horizon_y, horizon_pred, horizon_w = {}, {}, {}
+    task_scores = {}
+
     for r in ok_results:
         hz = r["horizon"]
-        horizon_scores[hz] = r["score"]
-        all_y.extend(r["y_hold"].tolist())
-        all_pred.extend(r["val_pred"].tolist())
-        all_w.extend(r["w_hold"].tolist())
-        logger.info(
-            f"  Horizon {hz:2d}: skill={r['score']:.6f} | "
-            f"time={r['elapsed']:.1f}s | GPU {r['gpu_id']}"
-        )
+        sc = r["sub_category"]
+        task_scores[(hz, sc)] = r["score"]
 
-    final_score = weighted_rmse_score(
-        np.array(all_y), np.array(all_pred), sample_weight=np.array(all_w)
-    )
+        if len(r["y_hold"]) > 0:
+            all_y.extend(r["y_hold"].tolist())
+            all_pred.extend(r["val_pred"].tolist())
+            all_w.extend(r["w_hold"].tolist())
+
+            if hz not in horizon_y:
+                horizon_y[hz] = []
+                horizon_pred[hz] = []
+                horizon_w[hz] = []
+            horizon_y[hz].extend(r["y_hold"].tolist())
+            horizon_pred[hz].extend(r["val_pred"].tolist())
+            horizon_w[hz].extend(r["w_hold"].tolist())
+
+    # Per-task scores
+    logger.info("\n  Per-task scores:")
+    for (hz, sc), score in sorted(task_scores.items()):
+        elapsed = next(
+            r["elapsed"] for r in ok_results
+            if r["horizon"] == hz and r["sub_category"] == sc
+        )
+        logger.info(f"    H{hz:2d} | SC={sc:>12s} | skill={score:.6f} | time={elapsed:.1f}s")
+
+    # Per-horizon aggregate scores
+    horizon_scores = {}
+    logger.info("\n  Per-horizon aggregate scores:")
+    for hz in sorted(horizon_y.keys()):
+        hz_score = weighted_rmse_score(
+            np.array(horizon_y[hz]), np.array(horizon_pred[hz]),
+            sample_weight=np.array(horizon_w[hz])
+        )
+        horizon_scores[hz] = hz_score
+        n_tasks = len([t for t in task_scores if t[0] == hz])
+        logger.info(f"    Horizon {hz:2d}: skill={hz_score:.6f} ({n_tasks} sub_categories)")
+
+    # Overall aggregate
+    final_score = 0.0
+    if all_y:
+        final_score = weighted_rmse_score(
+            np.array(all_y), np.array(all_pred), sample_weight=np.array(all_w)
+        )
     logger.info(f"\n  AGGREGATE CV SKILL: {final_score:.6f}")
 
     total_time = t_fe_elapsed + t_train_elapsed
@@ -438,19 +556,32 @@ def main():
     results_path = OUTPUTS_DIR / "gru_multi_gpu_results.txt"
     with open(results_path, "w") as f:
         f.write("=" * 70 + "\n")
-        f.write("EXPERIMENT 19: MULTI-GPU GRU PIPELINE\n")
+        f.write("EXPERIMENT 19: MULTI-GPU GRU PIPELINE (per horizon × sub_category)\n")
         f.write(f"Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n")
         f.write("=" * 70 + "\n\n")
         f.write(f"AGGREGATE CV SKILL: {final_score:.6f}\n\n")
+
         f.write("Per-horizon:\n")
-        for hz, score in horizon_scores.items():
-            elapsed = next(r["elapsed"] for r in ok_results if r["horizon"] == hz)
-            f.write(f"  Horizon {hz:2d}: {score:.6f} ({elapsed:.1f}s)\n")
+        for hz, score in sorted(horizon_scores.items()):
+            n_tasks = len([t for t in task_scores if t[0] == hz])
+            f.write(f"  Horizon {hz:2d}: {score:.6f} ({n_tasks} sub_categories)\n")
+
+        f.write("\nPer-task:\n")
+        for (hz, sc), score in sorted(task_scores.items()):
+            elapsed = next(
+                r["elapsed"] for r in ok_results
+                if r["horizon"] == hz and r["sub_category"] == sc
+            )
+            f.write(f"  H{hz:2d} | SC={sc:>12s} | {score:.6f} ({elapsed:.1f}s)\n")
+
         f.write(f"\nTotal wall-clock: {total_time:.1f}s ({total_time / 60:.1f} min)\n")
         f.write(f"  Feature engineering: {t_fe_elapsed:.1f}s\n")
         f.write(f"  Training (parallel): {t_train_elapsed:.1f}s\n\n")
         f.write(f"GPUs: {n_gpus}\n")
+        f.write(f"Total tasks: {len(tasks)}\n")
+        f.write(f"  Successful: {len(ok_results)} | Skipped: {len(skipped_results)} | Failed: {len(failed_results)}\n")
         f.write(f"Horizons: {horizons}\n")
+        f.write(f"Sub-categories: {unique_subcats}\n")
         f.write(f"Seeds: {args.seeds}\n")
         f.write(f"GRU config: {gru_config}\n")
 
@@ -473,7 +604,7 @@ def main():
             logger.info(f"Cleaned up: {tmp}")
 
     logger.info("PIPELINE COMPLETE.")
-    return {"final_score": final_score, "horizon_scores": horizon_scores}
+    return {"final_score": final_score, "horizon_scores": horizon_scores, "task_scores": task_scores}
 
 
 if __name__ == "__main__":

@@ -476,17 +476,26 @@ class HorizonGRUEstimator:
                 opt, T_max=self.max_epochs, eta_min=self.cosine_min_lr
             )
 
-        scaler = torch.amp.GradScaler("cuda", enabled=self.use_amp)
+        # NOTE: FP16 autocast is disabled for GRU — recurrent hidden-state
+        # computations lose precision in FP16, causing gradient vanishing and
+        # the model to output near-constant zeros (Val Skill stuck at 0.000000).
+        # GRU cells perform sequential multiply-accumulate across timesteps;
+        # FP16's limited mantissa (10-bit) causes cumulative precision loss.
+        # Training runs in full FP32 instead.
+        _use_amp_training = False  # force FP32 for GRU stability
+        scaler = torch.amp.GradScaler("cuda", enabled=_use_amp_training)
 
         # --- Training loop ---------------------------------------------------
         best_state: Optional[Dict] = None
         best_val = -1.0
         bad_epochs = 0
+        import time
 
         for epoch in range(self.max_epochs):
             self.model.train()
-            import time
             ep_start = time.time()
+            epoch_loss = 0.0
+            n_batches = 0
             print(f"[{self.device}] Epoch {epoch+1}/{self.max_epochs} - Starting training over {num_train_batches} batches...", flush=True)
             for b_idx, (xb_seq, xb_crit, yb, wb) in enumerate(train_ds.get_fast_batches(self.batch_size, shuffle=True)):
                 if (b_idx + 1) % 200 == 0:
@@ -497,10 +506,10 @@ class HorizonGRUEstimator:
                 wb = wb.to(self.device, non_blocking=True)
 
                 opt.zero_grad(set_to_none=True)
-                with torch.amp.autocast("cuda", enabled=self.use_amp):
+                with torch.amp.autocast("cuda", enabled=_use_amp_training):
                     pred = self.model(xb_seq, xb_crit)
                 
-                # Compute loss in FP32 to prevent NaNs and FP16 underflow/overflow
+                # Compute loss in FP32
                 pred_f32 = pred.float()
                 yb_f32 = yb.float()
                 wb_f32 = wb.float()
@@ -519,11 +528,15 @@ class HorizonGRUEstimator:
                 scaler.step(opt)
                 scaler.update()
 
+                epoch_loss += loss.item()
+                n_batches += 1
+
             if scheduler is not None:
                 scheduler.step()
 
+            avg_train_loss = epoch_loss / max(n_batches, 1)
             ep_time = time.time() - ep_start
-            print(f"[{self.device}] Epoch {epoch+1}/{self.max_epochs} - Training finished in {ep_time:.1f}s. Running validation...", flush=True)
+            print(f"[{self.device}] Epoch {epoch+1}/{self.max_epochs} - Training finished in {ep_time:.1f}s (avg loss: {avg_train_loss:.6f}). Running validation...", flush=True)
 
             # --- Validation evaluation ----------------------------------------
             if use_val:
@@ -531,7 +544,7 @@ class HorizonGRUEstimator:
                 preds_list = []
                 ys_list = []
                 ws_list = []
-                with torch.no_grad(), torch.amp.autocast("cuda", enabled=self.use_amp):
+                with torch.no_grad():
                     for xb_seq, xb_crit, yb, wb in val_ds.get_fast_batches(self.batch_size * 2, shuffle=False):
                         xb_seq = xb_seq.to(self.device, non_blocking=True)
                         xb_crit = xb_crit.to(self.device, non_blocking=True)
@@ -543,9 +556,20 @@ class HorizonGRUEstimator:
                 all_preds = np.concatenate(preds_list)
                 all_ys = np.concatenate(ys_list)
                 all_ws = np.concatenate(ws_list)
-                score = _skill_score(all_ys, all_preds, all_ws)
 
-                print(f"[{self.device}] Epoch {epoch+1}/{self.max_epochs} - Val Skill: {score:.6f} (Best: {best_val:.6f}, Patience: {bad_epochs}/{self.patience})", flush=True)
+                # Diagnostic: detect near-zero / constant / NaN predictions
+                pred_mean = np.mean(all_preds)
+                pred_std = np.std(all_preds)
+                pred_absmax = np.max(np.abs(all_preds))
+                n_nan = np.sum(np.isnan(all_preds))
+                y_std = np.std(all_ys)
+                print(
+                    f"[{self.device}]   Pred stats: mean={pred_mean:.6f}, std={pred_std:.6f}, "
+                    f"|max|={pred_absmax:.6f}, NaN={n_nan} | Target std={y_std:.6f}",
+                    flush=True,
+                )
+
+                score = _skill_score(all_ys, all_preds, all_ws)
 
                 if score > best_val + 1e-6:
                     best_val = score
@@ -555,8 +579,12 @@ class HorizonGRUEstimator:
                     }
                 else:
                     bad_epochs += 1
-                    if bad_epochs >= self.patience:
-                        break
+
+                print(f"[{self.device}] Epoch {epoch+1}/{self.max_epochs} - Val Skill: {score:.6f} (Best: {best_val:.6f}, Patience: {bad_epochs}/{self.patience})", flush=True)
+
+                if bad_epochs >= self.patience:
+                    print(f"[{self.device}] Early stopping triggered.", flush=True)
+                    break
 
         if best_state is not None:
             self.model.load_state_dict(best_state)
@@ -584,7 +612,7 @@ class HorizonGRUEstimator:
 
         # Collect predictions keyed by original index
         pred_map: Dict[int, float] = {}
-        with torch.no_grad(), torch.amp.autocast("cuda", enabled=self.use_amp):
+        with torch.no_grad():
             for xb_seq, xb_crit, orig_idx in inf_ds.get_fast_batches(self.batch_size * 2):
                 xb_seq = xb_seq.to(self.device, non_blocking=True)
                 xb_crit = xb_crit.to(self.device, non_blocking=True)
