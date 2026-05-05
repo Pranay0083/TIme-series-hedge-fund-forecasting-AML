@@ -31,6 +31,12 @@ import TrainingPipelineSlide from './slides/TrainingPipelineSlide'
 import DesignDecisionsSlide from './slides/DesignDecisionsSlide'
 import Phase2ConclusionSlide from './slides/Phase2ConclusionSlide'
 
+// Phase 3 slides
+import Phase3TitleSlide from './slides/Phase3TitleSlide'
+import WhyGRUSlide from './slides/WhyGRUSlide'
+import GRUImplementationSlide from './slides/GRUImplementationSlide'
+import LightGBMEnsembleSlide from './slides/LightGBMEnsembleSlide'
+
 const slides = [
   // Phase 1
   { component: TitleSlide, title: 'Title' },
@@ -60,6 +66,11 @@ const slides = [
   { component: TrainingPipelineSlide, title: 'Training Pipeline' },
   { component: DesignDecisionsSlide, title: 'Design Decisions' },
   { component: Phase2ConclusionSlide, title: 'Phase 2 Conclusion' },
+  // Phase 3 — Temporal Modeling
+  { component: Phase3TitleSlide, title: '⏳ Phase 3 — Temporal' },
+  { component: WhyGRUSlide, title: 'Why GRU?' },
+  { component: GRUImplementationSlide, title: 'GRU Architecture' },
+  { component: LightGBMEnsembleSlide, title: 'Multi-Horizon Strategy' },
 ]
 
 function App() {
@@ -99,8 +110,9 @@ function App() {
 
   const SlideComponent = slides[current].component
 
-  // Determine if current slide is in Phase 2 section
-  const isPhase2 = current >= 19
+  // Determine if current slide is in Phase 2 or Phase 3 section
+  const isPhase2 = current >= 19 && current < 26
+  const isPhase3 = current >= 26
 
   return (
     <div className="relative w-screen h-screen overflow-hidden bg-surface noise-bg">
@@ -125,7 +137,7 @@ function App() {
                   i === current 
                     ? 'bg-primary/20 text-primary-light font-medium' 
                     : 'text-text-secondary hover:text-text-primary hover:bg-surface-lighter'
-                } ${i === 19 ? 'mt-4 border-t border-border pt-4' : ''}`}>
+                } ${i === 19 || i === 26 ? 'mt-4 border-t border-border pt-4' : ''}`}>
                 <span className="text-text-muted mr-3 font-mono text-xs">{String(i + 1).padStart(2, '0')}</span>
                 {slide.title}
               </button>
@@ -149,6 +161,11 @@ function App() {
           {isPhase2 && (
             <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-accent/10 border border-accent/20 text-accent">
               Phase 2
+            </span>
+          )}
+          {isPhase3 && (
+            <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-primary/10 border border-primary/20 text-primary-light">
+              Phase 3
             </span>
           )}
           <span className="text-xs font-mono text-text-muted">
