@@ -1,0 +1,82 @@
+<!doctype html>
+<!--
+  Source for docs/media/social-preview.png (GitHub social preview, 1280x640).
+  Colours match client/src/index.css. The bars on the right use the real
+  per-horizon target standard deviations from pipeline/preprocess_config.json
+  (horizon_stats.h_std). Re-render with Playwright:
+    page.setViewportSize({ width: 1280, height: 640 }); page.screenshot({ path })
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Social preview</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { width: 1280px; height: 640px; overflow: hidden; }
+  body {
+    background: #0f0f1a;
+    color: #f1f5f9;
+    font-family: "Inter", -apple-system, "SF Pro Display", system-ui, sans-serif;
+    -webkit-font-smoothing: antialiased;
+    position: relative;
+  }
+  .orb { position: absolute; border-radius: 50%; pointer-events: none; }
+  .orb.a { width: 620px; height: 620px; left: -220px; top: -260px;
+           background: radial-gradient(circle, rgba(99,102,241,.28) 0%, transparent 70%); }
+  .orb.b { width: 700px; height: 700px; right: -260px; bottom: -320px;
+           background: radial-gradient(circle, rgba(34,211,238,.18) 0%, transparent 70%); }
+  .wrap { position: relative; display: grid; grid-template-columns: 1fr 430px; gap: 56px;
+          height: 100%; padding: 72px 80px; align-items: center; }
+  .eyebrow { display: inline-flex; align-items: center; gap: 10px; padding: 8px 16px;
+             border-radius: 999px; background: rgba(99,102,241,.1); border: 1px solid rgba(99,102,241,.25);
+             font: 500 15px/1 "JetBrains Mono", "SF Mono", Menlo, ui-monospace, monospace; color: #22d3ee;
+             letter-spacing: .08em; text-transform: uppercase; }
+  .eyebrow i { width: 8px; height: 8px; border-radius: 50%; background: #22d3ee; }
+  h1 { margin-top: 28px; font-size: 76px; line-height: 1.02; font-weight: 800; letter-spacing: -.025em; }
+  h1 .g { background: linear-gradient(135deg, #6366f1 0%, #22d3ee 55%, #818cf8 100%);
+          -webkit-background-clip: text; background-clip: text; color: transparent; }
+  p.sub { margin-top: 24px; font-size: 25px; line-height: 1.4; color: #94a3b8; max-width: 640px; }
+  .tags { margin-top: 34px; display: flex; flex-wrap: wrap; gap: 12px; }
+  .tags span { padding: 9px 16px; border-radius: 10px; background: #252540; border: 1px solid #2e2e4a;
+               font: 500 17px/1 "JetBrains Mono", "SF Mono", Menlo, ui-monospace, monospace; color: #cbd5e1; }
+  .card { background: rgba(26,26,46,.7); border: 1px solid rgba(99,102,241,.18); border-radius: 22px;
+          padding: 34px 34px 30px; }
+  .card h2 { font: 600 15px/1 "JetBrains Mono", "SF Mono", Menlo, ui-monospace, monospace; color: #94a3b8;
+             letter-spacing: .08em; text-transform: uppercase; }
+  .card .note { margin-top: 8px; font-size: 16px; color: #64748b; }
+  .rows { margin-top: 28px; display: grid; gap: 20px; }
+  .row { display: grid; grid-template-columns: 62px 1fr; align-items: center; gap: 14px; }
+  .row b { font: 600 18px/1 "JetBrains Mono", "SF Mono", Menlo, ui-monospace, monospace; color: #22d3ee; }
+  .track { height: 30px; border-radius: 8px; background: #1a1a2e; position: relative; overflow: hidden; }
+  .bar { position: absolute; inset: 0 auto 0 0; border-radius: 8px;
+         background: linear-gradient(90deg, rgba(99,102,241,.55), rgba(34,211,238,.75)); }
+  .bar em { position: absolute; right: 10px; top: 50%; transform: translateY(-50%);
+            font: 600 15px/1 "JetBrains Mono", "SF Mono", Menlo, ui-monospace, monospace; font-style: normal; color: #0f0f1a; }
+  .foot { margin-top: 26px; padding-top: 20px; border-top: 1px solid #2e2e4a;
+          font-size: 16px; color: #94a3b8; line-height: 1.45; }
+</style>
+</head>
+<body>
+  <div class="orb a"></div><div class="orb b"></div>
+  <div class="wrap">
+    <div>
+      <span class="eyebrow"><i></i>Kaggle · Advanced ML &amp; DL</span>
+      <h1><span class="g">Hedge Fund</span><br>Time-Series Forecasting</h1>
+      <p class="sub">Predicting returns of anonymous financial instruments 1, 3, 10 and 25 steps ahead.</p>
+      <div class="tags"><span>LightGBM</span><span>PyTorch</span><span>Entity embeddings</span><span>GRU</span></div>
+    </div>
+    <div class="card">
+      <h2>Why it is hard</h2>
+      <div class="note">Target std by forecast horizon (train set)</div>
+      <div class="rows">
+        <!-- widths: h_std / 17.04 (largest) -->
+        <div class="row"><b>h=1</b><div class="track"><div class="bar" style="width:48.2%"><em>8.2</em></div></div></div>
+        <div class="row"><b>h=3</b><div class="track"><div class="bar" style="width:67.0%"><em>11.4</em></div></div></div>
+        <div class="row"><b>h=10</b><div class="track"><div class="bar" style="width:86.5%"><em>14.7</em></div></div></div>
+        <div class="row"><b>h=25</b><div class="track"><div class="bar" style="width:100%"><em>17.0</em></div></div></div>
+      </div>
+      <div class="foot">Noise grows with the horizon, so each horizon gets its own models.</div>
+    </div>
+  </div>
+</body>
+</html>
