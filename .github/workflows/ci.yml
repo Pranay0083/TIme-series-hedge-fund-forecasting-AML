@@ -1,0 +1,43 @@
+# Light CI: no data and no training. Catches syntax errors, broken imports
+# and a broken results site.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  python:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Lint (syntax errors and undefined names only)
+        run: uvx ruff@0.17.8 check --select E9,F63,F7,F82 pipeline scripts notebooks
+      - name: Install dependencies (CPU-only PyTorch keeps this small)
+        run: |
+          uv venv --python 3.11
+          uv pip install torch --index-url https://download.pytorch.org/whl/cpu
+          uv pip install -r requirements.txt
+      - name: Smoke-import every pipeline module
+        run: .venv/bin/python scripts/smoke_import.py
+
+  site:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: client
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: client/package-lock.json
+      - run: npm ci
+      - run: npm run lint
+      - run: npm run build
