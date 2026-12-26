@@ -37,7 +37,7 @@ python3 pipeline/lgbm/submissions/14_per_sub_category_per_horizon.py
 
 Shared library code lives in `pipeline/lgbm/` (`01_paths.py` … `08_temporal_decay.py`); the submission scripts load those modules automatically.
 
-PyTorch scripts `15`–`17` load `pipeline/deeplearning/01_paths.py`, `02_logging.py`, and
+The GRU script `19` loads `pipeline/deeplearning/01_paths.py`, `02_logging.py`, and
 other numbered modules next to `submissions/` in the same way.
 
 ## Deep learning — main LightGBM-style pipeline (`09_main_pipeline.py`)
@@ -70,26 +70,29 @@ python3 pipeline/deeplearning/submissions/09_main_pipeline.py --mode infer \
   --test_data data/raw/combined/test.parquet
 ```
 
-## Deep learning — PyTorch submissions (`15`–`17`, LightGBM-style)
+## Deep learning — GRU per (horizon, sub_category) (`19_gru_multi_gpu_pipeline.py`)
 
-Same conventions as `pipeline/lgbm/submissions/`: **no CLI flags**, data from
-`data/raw/combined/*.parquet`, logs under `logs/`, metrics and submission CSVs under
-`outputs/`. Validation split uses **`ts_index <= 3500` for training / `> 3500` for
-holdout** (same `VAL_THRESHOLD` as LightGBM). Checkpoints (optional) under
-`pipeline/deeplearning/models/`.
+Same conventions as `pipeline/lgbm/submissions/`: data from `data/raw/combined/*.parquet`,
+logs under `logs/`, results under `outputs/`. Trains one GRU per (horizon, sub_category)
+pair and spreads the tasks across all visible GPUs. **Requires a CUDA GPU.**
 
-| Script | Description | Typical outputs under `outputs/` |
-|--------|-------------|----------------------------------|
-| `15_dl_baseline_torch.py` | Single-seed bottleneck MLP baseline | `dl_baseline_torch_results.txt`, `dl_baseline_torch_submission.csv` |
-| `16_dl_horizon_tuned_torch.py` | Per-horizon capacity / dropout tuning | `dl_horizon_tuned_torch_results.txt`, `dl_horizon_tuned_torch_submission.csv` |
-| `17_dl_seed_ensemble_torch.py` | Horizon tuning + 4-seed prediction average | `dl_seed_ensemble_torch_results.txt`, `dl_seed_ensemble_torch_submission.csv` |
+| Argument | Default | Description |
+|----------|---------|-------------|
+| `--horizons` | all | Horizons to train, e.g. `--horizons 1 3` |
+| `--subcategories` | all | Sub-categories to train |
+| `--gpus` | all visible | Number of GPUs to use |
+| `--seeds` | `42` | Seeds for a seed ensemble |
+| `--seq-len` | `10` | GRU sequence length |
+| `--batch-size` | `4096` | Batch size per GPU |
+| `--max-epochs` | `200` | Max epochs |
+| `--hidden-dim` | `64` | GRU hidden size |
+| `--patience` | `25` | Early-stopping patience |
 
-Examples (from **repository root**):
+Outputs: `outputs/gru_multi_gpu_results.txt`, `outputs/gru_multi_gpu_submission.csv` (when test data exists),
+checkpoints `pipeline/deeplearning/models/19_gru_h{h}_sc{sub_category}_seed{seed}.pt`.
 
 ```bash
-python3 pipeline/deeplearning/submissions/15_dl_baseline_torch.py
-python3 pipeline/deeplearning/submissions/16_dl_horizon_tuned_torch.py
-python3 pipeline/deeplearning/submissions/17_dl_seed_ensemble_torch.py
+python3 pipeline/deeplearning/submissions/19_gru_multi_gpu_pipeline.py --horizons 1 3
 ```
 
 ## Quick reference — where files are written
@@ -100,9 +103,9 @@ python3 pipeline/deeplearning/submissions/17_dl_seed_ensemble_torch.py
 | LightGBM logs | `logs/` at repo root |
 | `09_main_pipeline.py` submission | `./submission.csv` (cwd) |
 | `09_main_pipeline.py` models | `pipeline/deeplearning/models/` |
-| PyTorch `15`–`17` submissions | `outputs/dl_*_torch_submission.csv` |
-| PyTorch `.pt` checkpoints | `pipeline/deeplearning/models/` (e.g. `15_*_horizon_*.pt`) |
+| GRU results + submission | `outputs/gru_multi_gpu_*` |
+| GRU `.pt` checkpoints | `pipeline/deeplearning/models/19_gru_*.pt` |
 
 For `09_main_pipeline.py`, if a run fails, confirm `--train_data` / `--test_data`
-relative to your cwd or use absolute paths. Scripts `15`–`17` always use
+relative to your cwd or use absolute paths. Script `19` always uses
 `data/raw/combined/train.parquet` and `test.parquet` via `pipeline/deeplearning/01_paths.py`.
