@@ -45,6 +45,7 @@ The data comes from the Kaggle competition "ts-forecasting" (about 920 MB unzipp
 2. Put your API token in ~/.kaggle/kaggle.json (Kaggle > Settings > API > Create New Token).
 3. Download and unzip:
 
+   mkdir -p $DATA_DIR
    uvx kaggle competitions download ts-forecasting -p $DATA_DIR
    unzip $DATA_DIR/ts-forecasting.zip -d $DATA_DIR && rm $DATA_DIR/ts-forecasting.zip
 
